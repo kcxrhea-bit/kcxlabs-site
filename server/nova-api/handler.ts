@@ -1,6 +1,6 @@
 import { randomBytes, createHash } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
-import { verifyPassword } from "../media-api/_lib/auth.js";
+import { hashPassword, verifyPassword } from "../media-api/_lib/auth.js";
 import { json, parseCookie, toNodeHandler } from "../media-api/_lib/http.js";
 import { availability, NOVA_IDENTITY, validSync } from "./policy.js";
 
@@ -30,31 +30,46 @@ export async function handler(request: Request): Promise<Response> {
       return Number(rows[0].count) <= max;
     }
     if (endpoint === "login" && request.method === "POST") {
-      if (!await limit("owner-login", 12, 600000)) return json(429, {error:"Login rate limit; wait ten minutes"});
       const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
       const password = typeof body.password === "string" ? body.password : "";
       const novaEmail = (process.env.NOVA_OWNER_EMAIL || process.env.OWNER_EMAIL || "").toLowerCase();
       if (!process.env.NOVA_OWNER_PASSWORD_HASH || !novaEmail) return json(503, {error:"Owner password setup required"});
-      if (!password || password.length > 1024 || email !== novaEmail || !await verifyPassword(password, process.env.NOVA_OWNER_PASSWORD_HASH)) return json(401, {error:"Invalid credentials"});
+      if (email === novaEmail) {
+        if (!await limit("owner-login", 12, 600000)) return json(429, {error:"Login rate limit; wait ten minutes"});
+        if (!password || password.length > 1024 || !await verifyPassword(password, process.env.NOVA_OWNER_PASSWORD_HASH)) return json(401, {error:"Invalid credentials"});
+        const token = randomBytes(32).toString("hex");
+        await db`INSERT INTO nova_sessions (token_hash, kind, expires) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours')`;
+        return json(200, {ok:true}, {"Set-Cookie":cookie(token,43200)});
+      }
+      if (!email || !password || password.length > 1024) return json(401, {error:"Invalid credentials"});
+      if (!await limit(`user-login:${email}`, 5, 600000)) return json(429, {error:"Login rate limit; wait ten minutes"});
+      const userRows = await db`SELECT id, pw_hash FROM nova_users WHERE email=${email} AND enabled=true`;
+      if (!userRows.length || !await verifyPassword(password, String(userRows[0].pw_hash))) return json(401, {error:"Invalid credentials"});
       const token = randomBytes(32).toString("hex");
-      await db`INSERT INTO nova_sessions (token_hash, kind, expires) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours')`;
+      await db`INSERT INTO nova_sessions (token_hash, kind, expires, user_id) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours', ${Number(userRows[0].id)})`;
       return json(200, {ok:true}, {"Set-Cookie":cookie(token,43200)});
     }
     const token = bearer ?? parseCookie(request.headers.get("cookie"), COOKIE);
-    if (!token || !/^[a-f0-9]{64}$/.test(token)) return json(401, {error:"Owner sign-in required"});
-    const sessions = await db`SELECT kind FROM nova_sessions WHERE token_hash=${hash(token)} AND expires>NOW() AND revoked=false`;
+    if (!token || !/^[a-f0-9]{64}$/.test(token)) return json(401, {error:"Sign-in required"});
+    const sessions = await db`SELECT kind, user_id FROM nova_sessions WHERE token_hash=${hash(token)} AND expires>NOW() AND revoked=false`;
     if (!sessions.length) return json(401, {error:"Session expired or revoked"});
     const kind = String(sessions[0].kind);
+    const userId = sessions[0].user_id as number | null;
+    const isOwner = userId === null;
+    if (!isOwner) {
+      const activeUser = await db`SELECT enabled FROM nova_users WHERE id=${userId}`;
+      if (!activeUser.length || !activeUser[0].enabled) return json(401, {error:"Account disabled"});
+    }
     if (!await limit(`session:${hash(token)}`,120,60000)) return json(429, {error:"Request limit reached"});
     if (endpoint === "logout" && request.method === "POST") {
       await db`UPDATE nova_sessions SET revoked=true WHERE token_hash=${hash(token)}`;
       return json(200,{ok:true},{"Set-Cookie":cookie("",0)});
     }
-    if (endpoint === "revoke-all" && request.method === "POST" && kind === "browser") {
+    if (endpoint === "revoke-all" && request.method === "POST" && kind === "browser" && isOwner) {
       await db`UPDATE nova_sessions SET revoked=true`;
       return json(200,{ok:true},{"Set-Cookie":cookie("",0)});
     }
-    if (endpoint === "device" && request.method === "POST" && kind === "browser") {
+    if (endpoint === "device" && request.method === "POST" && kind === "browser" && isOwner) {
       if (!["android","desktop"].includes(String(body.kind))) return json(400,{error:"Select android or desktop"});
       const deviceToken=randomBytes(32).toString("hex");
       await db`INSERT INTO nova_sessions (token_hash, kind, expires) VALUES (${hash(deviceToken)}, ${String(body.kind)}, NOW()+INTERVAL '30 days')`;
@@ -71,23 +86,82 @@ export async function handler(request: Request): Promise<Response> {
       return json(200,{cloud:"cloud_connected",desktop:availability(presence?.seen ? String(presence.seen) : null,String(presence?.state ?? "")),
         shutdownEvidence:presence?.state === "shutdown" ? "Desktop reported shutdown" : "No confirmed shutdown report",
         inferenceConfigured:process.env.NOVA_GEMINI_FREE_TIER_CONFIRMED === "true" && !!process.env.NOVA_GEMINI_API_KEY && !!process.env.NOVA_GEMINI_MODEL,
-        computerOperations:false});
+        computerOperations:false,isOwner});
+    }
+    if (endpoint === "users" && isOwner) {
+      if (request.method === "GET")
+        return json(200,{users:await db`SELECT id,email,label,enabled,daily_limit,created FROM nova_users ORDER BY created`});
+      if (request.method === "POST") {
+        const action = typeof body.action === "string" ? body.action : "";
+        if (action === "create") {
+          const uemail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+          const label = typeof body.label === "string" ? body.label.trim() : "";
+          const upassword = typeof body.password === "string" ? body.password : "";
+          const daily_limit = typeof body.daily_limit === "number" ? Math.min(Math.max(1, Math.floor(body.daily_limit)), 50) : 10;
+          if (!uemail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(uemail)) return json(400,{error:"Valid email required"});
+          if (!label || label.length > 100) return json(400,{error:"Display name required (max 100 chars)"});
+          if (!upassword || upassword.length < 8 || upassword.length > 1024) return json(400,{error:"Password required (8–1024 chars)"});
+          const ownerEmail = (process.env.NOVA_OWNER_EMAIL || process.env.OWNER_EMAIL || "").toLowerCase();
+          if (uemail === ownerEmail) return json(409,{error:"Cannot create a user account for the owner email"});
+          const existing = await db`SELECT id FROM nova_users WHERE email=${uemail}`;
+          if (existing.length) return json(409,{error:"Email already registered"});
+          const count = await db`SELECT count(*) AS n FROM nova_users`;
+          if (Number(count[0].n) >= 50) return json(409,{error:"User account limit reached (50)"});
+          const pw_hash = await hashPassword(upassword);
+          await db`INSERT INTO nova_users (email, label, pw_hash, daily_limit) VALUES (${uemail}, ${label}, ${pw_hash}, ${daily_limit})`;
+          return json(201,{ok:true});
+        }
+        const id = typeof body.id === "number" && Number.isSafeInteger(body.id) ? body.id : null;
+        if (id === null) return json(400,{error:"User id required"});
+        if (action === "disable") { await db`UPDATE nova_users SET enabled=false WHERE id=${id}`; return json(200,{ok:true}); }
+        if (action === "enable") { await db`UPDATE nova_users SET enabled=true WHERE id=${id}`; return json(200,{ok:true}); }
+        if (action === "revoke-sessions") { await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`; return json(200,{ok:true}); }
+        if (action === "reset-password") {
+          const np = typeof body.password === "string" ? body.password : "";
+          if (!np || np.length < 8 || np.length > 1024) return json(400,{error:"New password required (8–1024 chars)"});
+          await db`UPDATE nova_users SET pw_hash=${await hashPassword(np)} WHERE id=${id}`;
+          return json(200,{ok:true});
+        }
+        if (action === "delete") {
+          await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`;
+          await db`DELETE FROM nova_items WHERE user_id=${id}`;
+          await db`DELETE FROM nova_users WHERE id=${id}`;
+          return json(200,{ok:true});
+        }
+        return json(400,{error:"Unknown action"});
+      }
     }
     if (endpoint === "sync" && kind !== "desktop") {
-      if (request.method === "GET") return json(200,{items:await db`SELECT id,kind,content,updated FROM nova_items ORDER BY updated DESC LIMIT 100`});
+      if (request.method === "GET") {
+        if (isOwner) return json(200,{items:await db`SELECT id,kind,content,updated FROM nova_items WHERE user_id IS NULL ORDER BY updated DESC LIMIT 100`});
+        return json(200,{items:await db`SELECT id,kind,content,updated FROM nova_items WHERE user_id=${userId} ORDER BY updated DESC LIMIT 100`});
+      }
       if (request.method === "POST" && validSync(body.kind,body.text,body.approved)) {
-        const count=await db`SELECT count(*) AS n FROM nova_items`;
-        if (Number(count[0].n)>=1000) return json(409,{error:"Storage item limit reached; remove approved items first"});
-        await db`INSERT INTO nova_items(kind,content) VALUES (${String(body.kind)},${String(body.text)})`;
+        const countRows = isOwner
+          ? await db`SELECT count(*) AS n FROM nova_items WHERE user_id IS NULL`
+          : await db`SELECT count(*) AS n FROM nova_items WHERE user_id=${userId}`;
+        if (Number(countRows[0].n)>=1000) return json(409,{error:"Storage item limit reached; remove approved items first"});
+        if (isOwner) await db`INSERT INTO nova_items(kind,content) VALUES (${String(body.kind)},${String(body.text)})`;
+        else await db`INSERT INTO nova_items(kind,content,user_id) VALUES (${String(body.kind)},${String(body.text)},${userId})`;
         return json(201,{ok:true});
       }
-      if (request.method === "DELETE" && Number.isSafeInteger(body.id)) { await db`DELETE FROM nova_items WHERE id=${Number(body.id)}`; return json(200,{ok:true}); }
+      if (request.method === "DELETE" && Number.isSafeInteger(body.id)) {
+        if (isOwner) await db`DELETE FROM nova_items WHERE id=${Number(body.id)} AND user_id IS NULL`;
+        else await db`DELETE FROM nova_items WHERE id=${Number(body.id)} AND user_id=${userId}`;
+        return json(200,{ok:true});
+      }
       return json(400,{error:"Explicit approval, supported kind and bounded text required"});
     }
     if (endpoint === "chat" && request.method === "POST" && kind !== "desktop") {
       if (body.cloudConsent !== true || typeof body.text !== "string" || !body.text.trim() || body.text.length>8000) return json(400,{error:"Text and explicit cloud consent required"});
       const model=process.env.NOVA_GEMINI_MODEL;
       if (process.env.NOVA_GEMINI_FREE_TIER_CONFIRMED !== "true" || !process.env.NOVA_GEMINI_API_KEY || !model || !/^[a-z0-9.-]+$/.test(model)) return json(503,{error:"Verified free-tier Gemini setup required"});
+      if (!isOwner && userId !== null) {
+        const uRows = await db`SELECT daily_limit FROM nova_users WHERE id=${userId} AND enabled=true`;
+        if (!uRows.length) return json(401,{error:"Account disabled"});
+        const userLimit = Math.min(Number(uRows[0].daily_limit) || 10, 50);
+        if (!await limit(`gemini-day-user:${userId}`,userLimit,86400000)) return json(429,{error:"Your daily message limit reached; contact the account owner"});
+      }
       if (!await limit("gemini-day",50,86400000)) return json(429,{error:"Local daily cap reached; no paid fallback"});
       const response=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{
         method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":process.env.NOVA_GEMINI_API_KEY},
