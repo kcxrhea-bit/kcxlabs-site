@@ -33,8 +33,9 @@ export async function handler(request: Request): Promise<Response> {
       if (!await limit("owner-login", 12, 600000)) return json(429, {error:"Login rate limit; wait ten minutes"});
       const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
       const password = typeof body.password === "string" ? body.password : "";
-      if (!process.env.NOVA_OWNER_PASSWORD_HASH || !process.env.OWNER_EMAIL) return json(503, {error:"Owner password setup required"});
-      if (!password || password.length > 1024 || email !== process.env.OWNER_EMAIL.toLowerCase() || !await verifyPassword(password, process.env.NOVA_OWNER_PASSWORD_HASH)) return json(401, {error:"Invalid credentials"});
+      const novaEmail = (process.env.NOVA_OWNER_EMAIL || process.env.OWNER_EMAIL || "").toLowerCase();
+      if (!process.env.NOVA_OWNER_PASSWORD_HASH || !novaEmail) return json(503, {error:"Owner password setup required"});
+      if (!password || password.length > 1024 || email !== novaEmail || !await verifyPassword(password, process.env.NOVA_OWNER_PASSWORD_HASH)) return json(401, {error:"Invalid credentials"});
       const token = randomBytes(32).toString("hex");
       await db`INSERT INTO nova_sessions (token_hash, kind, expires) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours')`;
       return json(200, {ok:true}, {"Set-Cookie":cookie(token,43200)});
