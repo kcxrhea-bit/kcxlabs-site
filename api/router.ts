@@ -28,6 +28,7 @@ import snapcalPairSession from "../server/snapcal-api/routes/auth/pair-session.j
 import snapcalPairSessionStatus from "../server/snapcal-api/routes/auth/pair-session-status.js";
 import snapcalPairRedeem from "../server/snapcal-api/routes/auth/pair-redeem.js";
 import snapcalOcrAppointment from "../server/snapcal-api/routes/ocr/appointment.js";
+import nova from "../server/nova-api/handler.js";
 
 /**
  * Single Vercel Function fronting the entire Media Center AND SnapCal APIs, to stay under the
@@ -115,6 +116,14 @@ const exactRoutes: Record<string, NodeHandler> = {
   "snapcal/v1/auth/pair/session": snapcalPairSession,
   "snapcal/v1/auth/pair/redeem": snapcalPairRedeem,
   "snapcal/v1/ocr/appointment": snapcalOcrAppointment,
+  "nova/login": nova,
+  "nova/logout": nova,
+  "nova/revoke-all": nova,
+  "nova/device": nova,
+  "nova/heartbeat": nova,
+  "nova/status": nova,
+  "nova/sync": nova,
+  "nova/chat": nova,
 };
 
 function matchDynamic(segments: string[]): NodeHandler | null {
