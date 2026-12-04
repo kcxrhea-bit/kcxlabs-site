@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-type Status={cloud:string;desktop:string;shutdownEvidence:string;inferenceConfigured:boolean;isOwner:boolean};
+type Status={cloud:string;desktop?:string;shutdownEvidence?:string;inferenceConfigured:boolean;isOwner:boolean};
 type ManagedUser={id:number;email:string;label:string;enabled:boolean;daily_limit:number;created:string};
 export function NovaPage() {
   const [locked,setLocked]=useState(true),[email,setEmail]=useState(""),[password,setPassword]=useState("");
@@ -42,8 +42,8 @@ export function NovaPage() {
       <p className="text-slate-400 text-sm">No private conversations or device status are returned before authentication.</p>
     </form>:<div className="mt-6 space-y-5">
       <div className="rounded-xl border border-cyan-900 p-4">
-        <p>{status?.cloud??"cloud_unavailable"} · {status?.desktop??"Desktop status unavailable"} {status?.isOwner&&<span className="text-cyan-400">[owner]</span>}</p>
-        <p className="text-sm text-slate-400">{status?.shutdownEvidence}</p>
+        <p>{status?.cloud??"cloud_unavailable"} {status?.isOwner&&<span> · {status?.desktop??"Desktop status unavailable"} <span className="text-cyan-400">[owner]</span></span>}</p>
+        {status?.isOwner&&<p className="text-sm text-slate-400">{status?.shutdownEvidence}</p>}
         <p className="text-sm text-slate-400">Computer operations are unavailable through cloud chat.</p>
       </div>
       <div className="flex gap-4 flex-wrap">

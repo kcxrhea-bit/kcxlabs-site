@@ -81,6 +81,17 @@ export async function handler(request: Request): Promise<Response> {
       return json(200,{ok:true});
     }
     if (endpoint === "status" && request.method === "GET") {
+      if (!isOwner) {
+        return json(200,{
+          cloud:"cloud_connected",
+          inferenceConfigured:
+            process.env.NOVA_GEMINI_FREE_TIER_CONFIRMED === "true" &&
+            !!process.env.NOVA_GEMINI_API_KEY &&
+            !!process.env.NOVA_GEMINI_MODEL,
+          computerOperations:false,
+          isOwner:false
+        });
+      }
       const rows=await db`SELECT seen,state FROM nova_presence WHERE id='desktop'`;
       const presence=rows[0];
       return json(200,{cloud:"cloud_connected",desktop:availability(presence?.seen ? String(presence.seen) : null,String(presence?.state ?? "")),
@@ -111,17 +122,57 @@ export async function handler(request: Request): Promise<Response> {
           await db`INSERT INTO nova_users (email, label, pw_hash, daily_limit) VALUES (${uemail}, ${label}, ${pw_hash}, ${daily_limit})`;
           return json(201,{ok:true});
         }
-        const id = typeof body.id === "number" && Number.isSafeInteger(body.id) ? body.id : null;
+
+        const rawId = body.id;
+        const parsedId = typeof rawId === "number"
+          ? rawId
+          : typeof rawId === "string" && /^[1-9][0-9]*$/.test(rawId)
+            ? Number(rawId)
+            : NaN;
+
+        const id = Number.isSafeInteger(parsedId) && parsedId > 0
+          ? parsedId
+          : null;
+
         if (id === null) return json(400,{error:"User id required"});
-        if (action === "disable") { await db`UPDATE nova_users SET enabled=false WHERE id=${id}`; return json(200,{ok:true}); }
-        if (action === "enable") { await db`UPDATE nova_users SET enabled=true WHERE id=${id}`; return json(200,{ok:true}); }
-        if (action === "revoke-sessions") { await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`; return json(200,{ok:true}); }
-        if (action === "reset-password") {
-          const np = typeof body.password === "string" ? body.password : "";
-          if (!np || np.length < 8 || np.length > 1024) return json(400,{error:"New password required (8–1024 chars)"});
-          await db`UPDATE nova_users SET pw_hash=${await hashPassword(np)} WHERE id=${id}`;
+
+        if (action === "disable") {
+          await db`WITH disabled AS (
+            UPDATE nova_users SET enabled=false
+            WHERE id=${id} RETURNING id
+          )
+          UPDATE nova_sessions SET revoked=true
+          WHERE user_id IN (SELECT id FROM disabled)`;
           return json(200,{ok:true});
         }
+
+        if (action === "enable") {
+          await db`UPDATE nova_users SET enabled=true WHERE id=${id}`;
+          return json(200,{ok:true});
+        }
+
+        if (action === "revoke-sessions") {
+          await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`;
+          return json(200,{ok:true});
+        }
+
+        if (action === "reset-password") {
+          const np = typeof body.password === "string" ? body.password : "";
+
+          if (!np || np.length < 8 || np.length > 1024)
+            return json(400,{error:"New password required (8–1024 chars)"});
+
+          await db`WITH changed AS (
+            UPDATE nova_users
+            SET pw_hash=${await hashPassword(np)}
+            WHERE id=${id} RETURNING id
+          )
+          UPDATE nova_sessions SET revoked=true
+          WHERE user_id IN (SELECT id FROM changed)`;
+
+          return json(200,{ok:true});
+        }
+
         if (action === "delete") {
           await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`;
           await db`DELETE FROM nova_items WHERE user_id=${id}`;
