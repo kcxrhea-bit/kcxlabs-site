@@ -7,7 +7,8 @@ import { availability, NOVA_IDENTITY, validSync } from "./policy.js";
 const COOKIE = "__Secure-nova";
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
 const cookie = (value: string, age: number) => `${COOKIE}=${value}; Path=/api/nova; HttpOnly; Secure; SameSite=Strict; Max-Age=${age}`;
-const origins = new Set(["https://kcxlabs.org", "https://www.kcxlabs.org", "https://nova.kcxlabs.org"]);
+const origins = new Set(["https://kcxlabs.org", "https://www.kcxlabs.org", "https://nova.kcxlabs.org",
+  ...(process.env.NOVA_EXTRA_ORIGIN ? [process.env.NOVA_EXTRA_ORIGIN] : [])]);
 
 export async function handler(request: Request): Promise<Response> {
   try {
