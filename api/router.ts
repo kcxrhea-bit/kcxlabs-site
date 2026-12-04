@@ -125,6 +125,7 @@ const exactRoutes: Record<string, NodeHandler> = {
   "nova/sync": nova,
   "nova/chat": nova,
   "nova/users": nova,
+  "nova/change-password": nova,
 };
 
 function matchDynamic(segments: string[]): NodeHandler | null {

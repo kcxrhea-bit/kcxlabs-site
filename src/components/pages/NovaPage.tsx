@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-type Status={cloud:string;desktop?:string;shutdownEvidence?:string;inferenceConfigured:boolean;isOwner:boolean};
+type Status={cloud:string;desktop?:string;shutdownEvidence?:string;inferenceConfigured:boolean;isOwner:boolean;mustChangePassword?:boolean};
 type ManagedUser={id:number;email:string;label:string;enabled:boolean;daily_limit:number;created:string};
 export function NovaPage() {
   const [locked,setLocked]=useState(true),[email,setEmail]=useState(""),[password,setPassword]=useState("");
@@ -10,6 +10,11 @@ export function NovaPage() {
   const [users,setUsers]=useState<ManagedUser[]>([]),[usersLoaded,setUsersLoaded]=useState(false);
   const [newUser,setNewUser]=useState({email:"",label:"",password:"",daily_limit:10});
   const [resetTarget,setResetTarget]=useState<{id:number;password:string}|null>(null);
+  const [currentPassword,setCurrentPassword]=useState("");
+  const [newPassword,setNewPassword]=useState("");
+  const [confirmPassword,setConfirmPassword]=useState("");
+  const [notice,setNotice]=useState("");
+
   async function api(path:string,method="GET",body?:unknown) {
     const response=await fetch(`/api/nova/${path}`,{method,credentials:"same-origin",headers:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const data=await response.json();
@@ -22,6 +27,46 @@ export function NovaPage() {
   useEffect(()=>{if(locked)return;const t=setInterval(()=>{void refresh();},30000);return()=>clearInterval(t);},[locked]);
   useEffect(()=>{if(!locked&&status?.isOwner&&!usersLoaded)void loadUsers();},[locked,status?.isOwner]);
   async function login(e:React.FormEvent){e.preventDefault();setBusy(true);try{await api("login","POST",{email,password});setPassword("");await refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
+  async function changePassword(e:React.FormEvent) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+
+    if (newPassword.length < 8 || newPassword.length > 1024) {
+      setError("Password must contain 8-1024 characters.");
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setError("New passwords do not match.");
+      return;
+    }
+
+    if (currentPassword === newPassword) {
+      setError("New password must differ from the temporary password.");
+      return;
+    }
+
+    setBusy(true);
+
+    try {
+      await api("change-password","POST",{currentPassword,newPassword});
+      setPassword("");
+      setMessages([]);
+      setItems([]);
+      setStatus(null);
+      setLocked(true);
+      setNotice("Password changed successfully. Sign in with your new password.");
+    } catch(e) {
+      setError((e as Error).message);
+    } finally {
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setBusy(false);
+    }
+  }
+
   async function send(e:React.FormEvent){e.preventDefault();setBusy(true);try{const reply=await api("chat","POST",{text,cloudConsent:consent});setMessages(m=>[...m,{role:"You",text},{role:"NOVA",text:reply.text}]);setText("");setError("");}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
   async function save(message:string){try{await api("sync","POST",{kind:"conversation",text:message,approved:true});setItems((await api("sync")).items);setError("");}catch(e){setError((e as Error).message);}}
   async function userAction(action:string,id:number,extra?:Record<string,unknown>){
@@ -34,12 +79,33 @@ export function NovaPage() {
   return <section className="mx-auto max-w-4xl px-6 py-24 text-white">
     <p className="text-cyan-300">KCxLabs · Private assistant</p><h1 className="text-4xl font-semibold">NOVA</h1>
     {error&&<p role="alert" className="my-4 text-amber-300">{error}</p>}
+    {notice&&<p role="status" className="my-4 text-green-300">{notice}</p>}
     {locked?<form onSubmit={login} className="mt-8 grid max-w-md gap-4 rounded-xl border border-cyan-900 bg-slate-950 p-6">
       <h2 className="text-xl">Sign in</h2>
       <label>Email<input className="mt-1 w-full rounded bg-slate-800 p-3" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required/></label>
       <label>NOVA password<input className="mt-1 w-full rounded bg-slate-800 p-3" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/></label>
       <button disabled={busy} className="rounded bg-cyan-800 p-3">Unlock NOVA</button>
       <p className="text-slate-400 text-sm">No private conversations or device status are returned before authentication.</p>
+    </form>:status?.mustChangePassword?<form onSubmit={changePassword} className="mt-8 grid max-w-md gap-4 rounded-xl border border-cyan-900 bg-slate-950 p-6">
+      <h2 className="text-xl font-semibold">Change your password</h2>
+      <p className="text-sm text-slate-400">You must replace your temporary password before accessing NOVA.</p>
+
+      <label>Temporary password
+        <input className="mt-1 w-full rounded bg-slate-800 p-3" type="password" autoComplete="current-password" value={currentPassword} onChange={e=>setCurrentPassword(e.target.value)} required maxLength={1024}/>
+      </label>
+
+      <label>New private password
+        <input className="mt-1 w-full rounded bg-slate-800 p-3" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} required minLength={8} maxLength={1024}/>
+      </label>
+
+      <label>Confirm new password
+        <input className="mt-1 w-full rounded bg-slate-800 p-3" type="password" autoComplete="new-password" value={confirmPassword} onChange={e=>setConfirmPassword(e.target.value)} required minLength={8} maxLength={1024}/>
+      </label>
+
+      <button disabled={busy} className="rounded bg-cyan-800 p-3 disabled:opacity-50">Change password</button>
+
+      <button type="button" disabled={busy} className="rounded bg-slate-700 p-3" onClick={()=>{void api("logout","POST",{}).then(()=>{setCurrentPassword("");setNewPassword("");setConfirmPassword("");setStatus(null);setLocked(true);setError("");}).catch(e=>setError(e.message));}}>Sign out</button>
+
     </form>:<div className="mt-6 space-y-5">
       <div className="rounded-xl border border-cyan-900 p-4">
         <p>{status?.cloud??"cloud_unavailable"} {status?.isOwner&&<span> · {status?.desktop??"Desktop status unavailable"} <span className="text-cyan-400">[owner]</span></span>}</p>

@@ -43,28 +43,80 @@ export async function handler(request: Request): Promise<Response> {
       }
       if (!email || !password || password.length > 1024) return json(401, {error:"Invalid credentials"});
       if (!await limit(`user-login:${email}`, 5, 600000)) return json(429, {error:"Login rate limit; wait ten minutes"});
-      const userRows = await db`SELECT id, pw_hash FROM nova_users WHERE email=${email} AND enabled=true`;
+      const userRows = await db`SELECT id, pw_hash, session_version FROM nova_users WHERE email=${email} AND enabled=true`;
       if (!userRows.length || !await verifyPassword(password, String(userRows[0].pw_hash))) return json(401, {error:"Invalid credentials"});
       const token = randomBytes(32).toString("hex");
-      await db`INSERT INTO nova_sessions (token_hash, kind, expires, user_id) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours', ${Number(userRows[0].id)})`;
+      await db`INSERT INTO nova_sessions (token_hash, kind, expires, user_id, session_version) VALUES (${hash(token)}, 'browser', NOW() + INTERVAL '12 hours', ${String(userRows[0].id)}, ${String(userRows[0].session_version)})`;
       return json(200, {ok:true}, {"Set-Cookie":cookie(token,43200)});
     }
     const token = bearer ?? parseCookie(request.headers.get("cookie"), COOKIE);
     if (!token || !/^[a-f0-9]{64}$/.test(token)) return json(401, {error:"Sign-in required"});
-    const sessions = await db`SELECT kind, user_id FROM nova_sessions WHERE token_hash=${hash(token)} AND expires>NOW() AND revoked=false`;
+    const sessions = await db`SELECT kind, user_id, session_version FROM nova_sessions WHERE token_hash=${hash(token)} AND expires>NOW() AND revoked=false`;
     if (!sessions.length) return json(401, {error:"Session expired or revoked"});
     const kind = String(sessions[0].kind);
     const userId = sessions[0].user_id as number | null;
     const isOwner = userId === null;
+    let mustChangePassword = false;
+
     if (!isOwner) {
-      const activeUser = await db`SELECT enabled FROM nova_users WHERE id=${userId}`;
-      if (!activeUser.length || !activeUser[0].enabled) return json(401, {error:"Account disabled"});
+      const activeUser = await db`SELECT enabled,must_change_password,session_version FROM nova_users WHERE id=${userId}`;
+
+      if (!activeUser.length || !activeUser[0].enabled)
+        return json(401, {error:"Account disabled"});
+
+      if (sessions[0].session_version == null ||
+          String(sessions[0].session_version) !== String(activeUser[0].session_version))
+        return json(401,{error:"Session expired or revoked"});
+
+      mustChangePassword = activeUser[0].must_change_password === true;
+
+      if (mustChangePassword && !["status","logout","change-password"].includes(endpoint ?? ""))
+        return json(403, {error:"Password change required"});
     }
     if (!await limit(`session:${hash(token)}`,120,60000)) return json(429, {error:"Request limit reached"});
     if (endpoint === "logout" && request.method === "POST") {
       await db`UPDATE nova_sessions SET revoked=true WHERE token_hash=${hash(token)}`;
       return json(200,{ok:true},{"Set-Cookie":cookie("",0)});
     }
+    if (endpoint === "change-password" && request.method === "POST" && kind === "browser" && !isOwner) {
+      const current = typeof body.currentPassword === "string" ? body.currentPassword : "";
+      const next = typeof body.newPassword === "string" ? body.newPassword : "";
+
+      if (!current || current.length > 1024 || next.length < 8 || next.length > 1024)
+        return json(400,{error:"Current password and new password (8-1024 chars) required"});
+
+      if (current === next)
+        return json(400,{error:"New password must differ from the current password"});
+
+      if (!await limit(`password-change:${userId}`,5,600000))
+        return json(429,{error:"Password change rate limit; wait ten minutes"});
+
+      const rows = await db`SELECT pw_hash FROM nova_users WHERE id=${userId} AND enabled=true`;
+
+      if (!rows.length || !await verifyPassword(current,String(rows[0].pw_hash)))
+        return json(403,{error:"Current password is incorrect"});
+
+      const nextHash = await hashPassword(next);
+
+      const changed = await db`WITH updated AS (
+        UPDATE nova_users
+        SET pw_hash=${nextHash},must_change_password=false,session_version=session_version+1
+        WHERE id=${userId} AND enabled=true
+        AND pw_hash=${String(rows[0].pw_hash)}
+        AND session_version=${String(sessions[0].session_version)}
+        RETURNING id
+      ), revoked AS (
+        UPDATE nova_sessions SET revoked=true
+        WHERE user_id IN (SELECT id FROM updated)
+      )
+      SELECT id FROM updated`;
+
+      if (!changed.length)
+        return json(409,{error:"Account changed; sign in again"});
+
+      return json(200,{ok:true},{"Set-Cookie":cookie("",0)});
+    }
+
     if (endpoint === "revoke-all" && request.method === "POST" && kind === "browser" && isOwner) {
       await db`UPDATE nova_sessions SET revoked=true`;
       return json(200,{ok:true},{"Set-Cookie":cookie("",0)});
@@ -89,7 +141,7 @@ export async function handler(request: Request): Promise<Response> {
             !!process.env.NOVA_GEMINI_API_KEY &&
             !!process.env.NOVA_GEMINI_MODEL,
           computerOperations:false,
-          isOwner:false
+          isOwner:false,mustChangePassword
         });
       }
       const rows=await db`SELECT seen,state FROM nova_presence WHERE id='desktop'`;
@@ -138,7 +190,7 @@ export async function handler(request: Request): Promise<Response> {
 
         if (action === "disable") {
           await db`WITH disabled AS (
-            UPDATE nova_users SET enabled=false
+            UPDATE nova_users SET enabled=false,session_version=session_version+1
             WHERE id=${id} RETURNING id
           )
           UPDATE nova_sessions SET revoked=true
@@ -152,7 +204,13 @@ export async function handler(request: Request): Promise<Response> {
         }
 
         if (action === "revoke-sessions") {
-          await db`UPDATE nova_sessions SET revoked=true WHERE user_id=${id}`;
+          await db`WITH changed AS (
+            UPDATE nova_users
+            SET session_version=session_version+1
+            WHERE id=${id} RETURNING id
+          )
+          UPDATE nova_sessions SET revoked=true
+          WHERE user_id IN (SELECT id FROM changed)`;
           return json(200,{ok:true});
         }
 
@@ -164,7 +222,7 @@ export async function handler(request: Request): Promise<Response> {
 
           await db`WITH changed AS (
             UPDATE nova_users
-            SET pw_hash=${await hashPassword(np)}
+            SET pw_hash=${await hashPassword(np)},must_change_password=true,session_version=session_version+1
             WHERE id=${id} RETURNING id
           )
           UPDATE nova_sessions SET revoked=true
