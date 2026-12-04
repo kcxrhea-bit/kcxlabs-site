@@ -173,6 +173,20 @@ export async function handler(request: Request): Promise<Response> {
       return json(200,{text,stored:false});
     }
     return json(404,{error:"Capability unavailable"});
-  } catch { return json(503,{error:"NOVA Cloud dependency unavailable"}); }
+  } catch (error: unknown) {
+    const err = error as { code?: unknown };
+    const code = typeof err?.code === "string"
+      && /^[A-Z0-9]{5}$/.test(err.code)
+      ? err.code : "UNKNOWN";
+
+    console.error("[NOVA] Dependency failure", {
+      endpoint: new URL(request.url).pathname.split("/").at(-1),
+      code
+    });
+
+    return json(503, {
+      error: "NOVA Cloud dependency unavailable"
+    });
+  }
 }
 export default toNodeHandler(handler);
