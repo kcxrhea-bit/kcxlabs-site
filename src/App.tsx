@@ -4,6 +4,7 @@ import { KidsAccessPage } from "./components/pages/KidsAccessPage";
 import { ClipsPage, SharePage } from "./components/pages/MediaPublicPages";
 import { NexusCloudPage } from "./components/pages/NexusCloudPage";
 import { NexusCloudPortalPage } from "./components/pages/NexusCloudPortalPage";
+import { NovaPage } from "./components/pages/NovaPage";
 import { SnapCalPage } from "./components/pages/SnapCalPage";
 import { EcosystemSection } from "./components/sections/EcosystemSection";
 import { FuturePreviewSection } from "./components/sections/FuturePreviewSection";
@@ -22,10 +23,11 @@ export default function App() {
   }
 
   const route = resolvePublicRoute(window.location.pathname);
+  const nova = window.location.pathname.replace(/\/$/, "") === "/nova" || window.location.hostname === "nova.kcxlabs.org";
 
   return (
     <AppShell>
-      {route === "beta" ? (
+      {nova ? (<NovaPage />) : route === "beta" ? (
         <BetaPage />
       ) : route === "nexus" ? (
         <NexusCloudPage />
