@@ -240,3 +240,78 @@ The JARVIS plugin for NOVA heartbeats uses a Desktop device token (`kind: "deskt
 |---|---|
 | 2026-12-03 | Migration 008 applied to Neon production |
 | 2026-12-03 | Runbook created; 4 env vars added to `feat/nova-cloud` preview; 3 secrets pending operator input |
+| 2026-12-04 | NOVA Cloud live in production; owner login + chat verified |
+| 2026-12-04 | NOVA_OWNER_EMAIL hotfix merged to main |
+| 2026-12-04 | feat/nova-users: migration 009, user management endpoints, NovaPage Manage Users panel |
+
+---
+
+## 12. User Management (migration 009)
+
+### Overview
+
+Owner can invite users via the **Manage Users** panel at `/nova`. Each user has independent conversation history and sync items invisible to all others. No public registration.
+
+### Database changes (migration 009)
+
+Apply to Neon **preview** branch first, then **production** after preview passes.
+
+```sql
+-- paste contents of db/migrations/009_nova_users.sql
+```
+
+Steps:
+1. Open Neon Console → project `kcxlabs-media` → select branch
+2. Paste and run `db/migrations/009_nova_users.sql`
+3. Verify: `SELECT column_name FROM information_schema.columns WHERE table_name='nova_sessions';` should include `user_id`
+
+### New API endpoint
+
+`GET /api/nova/users` — list users (owner only)
+`POST /api/nova/users` — actions: `create`, `disable`, `enable`, `delete`, `reset-password`, `revoke-sessions` (owner only)
+
+Registered in `api/router.ts` as `nova/users`.
+
+### Auth changes
+
+- Login now checks owner email first; falls back to `nova_users` table if email doesn't match owner
+- Sessions carry `user_id` (NULL = owner); disabled accounts rejected immediately
+- Device tokens and revoke-all restricted to owner only
+
+### Sync isolation
+
+- Owner sees only items where `user_id IS NULL`
+- Users see only their own items (by `user_id`)
+- Cross-user access is prevented server-side
+
+### Rate limits
+
+- Shared Gemini cap: 50 req/UTC day (all accounts combined)
+- Per-user sub-cap: `daily_limit` column (default 10, max 50, configurable by owner)
+- Owner has no per-user sub-cap (uses shared cap directly)
+- User login: 5 attempts per 10 minutes per email (independent of owner-login bucket)
+
+### Deployment checklist for user management
+
+- [ ] Apply migration 009 to Neon **preview** branch
+- [ ] Push `feat/nova-users` branch → Vercel preview build
+- [ ] Log in as owner, verify Manage Users panel loads
+- [ ] Create a test user account, log in as that user, verify chat works
+- [ ] Verify owner conversation history not visible to test user
+- [ ] Disable test user, verify their session is rejected
+- [ ] Delete test user, verify cleanup
+- [ ] Request approval to merge to main and apply migration 009 to production
+
+---
+
+## 13. Production Status (as of 2026-12-04)
+
+| Item | Status |
+|---|---|
+| NOVA Cloud live at kcxlabs.org/nova | ✅ Verified 2026-12-04 |
+| Owner login + Gemini chat on production | ✅ Verified by operator 2026-12-04 |
+| Migration 008 on production Neon | ✅ Applied 2026-12-03 |
+| Migration 009 on production Neon | ⏳ Pending — apply after preview passes |
+| feat/nova-users preview deployment | ⏳ Pending — operator must push branch |
+| User management preview tested | ⏳ Pending |
+
